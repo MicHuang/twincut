@@ -660,6 +660,12 @@ is_video_ext(){
 # Cache meta
 read_cache_meta(){ [[ -f "$1" ]] && grep -m1 '^# meta:' "$1" 2>/dev/null || true; }
 write_cache_meta(){ local ts; ts="$(date -u +"%Y-%m-%dT%H:%M:%SZ")"; echo "# meta: algo=$ALGO; min_size=$MIN_SIZE; exts=$EXTS; created=$ts" > "$1"; }
+# Print a hash list's data rows (every line that is not a '#' header). A cache
+# holding only its "# meta:" header, or an empty per-run list, is valid and
+# empty: grep reports "no lines selected" as status 1, which errexit/pipefail
+# would turn into an abort before run_end. Only that status is tolerated — an
+# unreadable file (2) still fails the run.
+cache_rows(){ grep -v '^#' "$1" || [[ $? -eq 1 ]]; }
 should_rebuild_cache(){
   local cache_file="$1" meta; meta="$(read_cache_meta "$cache_file")"
   $REBUILD_CACHE && return 0
@@ -687,11 +693,11 @@ should_rebuild_cache(){
 prune_cache_missing(){ # keep header + live files only
   local cache_file="$1" before after tmp
   [[ -f "$cache_file" ]] || return 0
-  before=$(grep -v '^#' "$cache_file" 2>/dev/null | wc -l | tr -d ' ')
+  before=$(cache_rows "$cache_file" 2>/dev/null | wc -l | tr -d ' ')
   tmp="$(mktemp)"; grep '^#' "$cache_file" 2>/dev/null > "$tmp" || true
-  grep -v '^#' "$cache_file" 2>/dev/null | awk -F '\t' 'NF>=2 {print $1"\t"$2}' | while IFS=$'\t' read -r hh pp; do [[ -e "$pp" ]] && printf "%s\t%s\n" "$hh" "$pp" >> "$tmp" || true; done
+  cache_rows "$cache_file" 2>/dev/null | awk -F '\t' 'NF>=2 {print $1"\t"$2}' | while IFS=$'\t' read -r hh pp; do [[ -e "$pp" ]] && printf "%s\t%s\n" "$hh" "$pp" >> "$tmp" || true; done
   mv "$tmp" "$cache_file"
-  after=$(grep -v '^#' "$cache_file" 2>/dev/null | wc -l | tr -d ' ')
+  after=$(cache_rows "$cache_file" 2>/dev/null | wc -l | tr -d ' ')
   local removed=$(( before - after )); (( removed > 0 )) && echo "[*] Pruned cache: $cache_file (removed $removed stale entries)" || true
 }
 
@@ -1327,7 +1333,7 @@ for BDIR in ${BACKUP_DIRS[@]+"${BACKUP_DIRS[@]}"}; do
   fi
   # --- Intra-backup duplicate detection (exact hash match within backup set) ---
     DUP_HASHES_FILE="$(mktemp)"
-    grep -v '^#' "$TMP_CACHE" | awk -F '\t' 'NF>=2{print $1}' | sort | uniq -d > "$DUP_HASHES_FILE"
+    cache_rows "$TMP_CACHE" | awk -F '\t' 'NF>=2{print $1}' | sort | uniq -d > "$DUP_HASHES_FILE"
     DUP_COUNT=$(wc -l < "$DUP_HASHES_FILE" | tr -d ' ')
     echo "[*] Backup-internal duplicate hashes: $DUP_COUNT"
     if [[ "$DUP_COUNT" -gt 0 ]]; then
@@ -1447,7 +1453,7 @@ fi
 
 # If user didn't request backup-internal dupe report/fix, still compute a count-only summary
 if ( $DO_CROSS || $DO_BACKUP_SELF ) && ! $REPORT_BACKUP_DUPES && ! $FIX_BACKUP_DUPES; then
-  BK_DUPE_CNT=$(grep -v '^#' "$TMP_CACHE" 2>/dev/null | awk -F '\t' 'NF>=2{c[$1]++} END{ s=0; for (h in c) if (c[h]>1) s+=c[h]-1; print s+0 }')
+  BK_DUPE_CNT=$(cache_rows "$TMP_CACHE" 2>/dev/null | awk -F '\t' 'NF>=2{c[$1]++} END{ s=0; for (h in c) if (c[h]>1) s+=c[h]-1; print s+0 }')
   BK_DUPE_NOTE=" (count-only)"
   [[ $BK_DUPE_CNT -gt 0 ]] && echo "[i] Backup appears to contain duplicate files: $BK_DUPE_CNT. Use --report-backup-dupes to list or --fix-backup-dupes to move them."
 fi
@@ -1682,8 +1688,8 @@ if $REPORT_SOURCE_DUPES || $FIX_SOURCE_DUPES; then
     # from being treated as "source-internal".
     SRC_FILTERED="$(mktemp)"
     SRC_DIR_PREFIX="${SOURCE_DIR%/}/"
-    # Keep header lines if present (none expected here), then only pass live rows under SOURCE_DIR
-    grep -v '^#' "$SRC_HASHLIST_FILE" 2>/dev/null \
+    # Drop the cache's "# meta:" header (the per-run list has none), then pass only live rows under SOURCE_DIR
+    cache_rows "$SRC_HASHLIST_FILE" 2>/dev/null \
       | awk -F '\t' -v dir="$SRC_DIR_PREFIX" 'NF>=2 && index($2,dir)==1 {print $0}' \
       | while IFS=$'\t' read -r h p; do
           [[ -n "$p" && -e "$p" ]] && printf "%s\t%s\n" "$h" "$p" || true
