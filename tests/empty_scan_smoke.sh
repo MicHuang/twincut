@@ -126,14 +126,15 @@ check_case "$L" --source "$TMP/$L/src" --backup "$TMP/$L/bk" \
 # run as root.
 #
 # unreadable_case <label> <index> <mode> <twincut args...>
-# Previews once so <index> exists, then gives it <mode> for one run with
-# --exit-code-on-dupes and restores it. The stderr check keys on "<file>: ",
-# the shape of a read error, because the run's own "Using cache: <path>" line
-# names the same file.
+# Previews once so <index> exists and keeps a copy of it, then gives it <mode>
+# for one run with --exit-code-on-dupes and restores it. The run must leave the
+# index as it was. The stderr check keys on "<file>: ", the shape of a read
+# error, because the run's own "Using cache: <path>" line names the same file.
 unreadable_case(){
   local label="$1" idx="$2" mode="$3" rc=0; shift 3
   ( cd "$TMP/$label" && "$TW" "$@" --dry-run ) </dev/null >/dev/null 2>&1 || true
   assert "$label: preview left the index" "[ -f '$idx' ]"
+  cp "$idx" "$TMP/$label.idx"
   chmod "$mode" "$idx"
   ( cd "$TMP/$label" && "$TW" "$@" --exit-code-on-dupes --json-events ) \
     </dev/null >"$TMP/$label.out" 2>"$TMP/$label.err" || rc=$?
@@ -142,6 +143,7 @@ unreadable_case(){
   assert "$label: not with the duplicates-processed code" "[ '$rc' != '1' ]"
   assert "$label: the read error reaches stderr" \
     "grep -qF -- '${idx##*/}: ' '$TMP/$label.err'"
+  assert "$label: left the index as it was" "cmp -s '$TMP/$label.idx' '$idx'"
 }
 
 # A missing index is not an unreadable one. --force-use-cache keeps the source
@@ -198,14 +200,40 @@ else
     "[ -e '$TMP/$L/bk/x.jpg' ] && [ -e '$TMP/$L/bk/y.jpg' ]"
 
   # Nor may the run offer to rebuild an index it cannot read. Rewriting one
-  # truncates it, and when it cannot be written either, the failed redirect
-  # exits 1. --rebuild-cache reaches that write without a terminal; accepting
-  # the interactive "Cache exists without metadata. Rebuild now?" does too.
-  L=unreadable-index-rebuild
+  # truncates it (mode 200), and when it cannot be written either (000), the
+  # failed redirect exits 1. --rebuild-cache reaches that write without a
+  # terminal; accepting the interactive "Cache exists without metadata.
+  # Rebuild now?" does too.
+  for mode in 200 000; do
+    L=unreadable-index-rebuild-$mode
+    photo "$TMP/$L/src" "src-$L"; photo "$TMP/$L/bk" "bk-$L"
+    unreadable_case "$L" "$TMP/$L/bk/.backup_hashindex.txt" "$mode" \
+      --source "$TMP/$L/src" --backup "$TMP/$L/bk" --dry-run --rebuild-cache \
+      --quarantine "$TMP/$L/quar"
+  done
+
+  # Nor write anything else first. A scan run's first writes come before the
+  # scan: the --rebuild-video-meta rebuild, then the quarantine directory. The
+  # preview runs --exact, so it builds no video-meta index, and the run gets a
+  # quarantine path of its own; neither may exist afterwards.
+  L=unreadable-index-writes-nothing
   photo "$TMP/$L/src" "src-$L"; photo "$TMP/$L/bk" "bk-$L"
-  unreadable_case "$L" "$TMP/$L/bk/.backup_hashindex.txt" 000 \
-    --source "$TMP/$L/src" --backup "$TMP/$L/bk" --dry-run --rebuild-cache \
-    --quarantine "$TMP/$L/quar"
+  ( cd "$TMP/$L" && "$TW" --source "$TMP/$L/src" --backup "$TMP/$L/bk" \
+      --exact --dry-run --quarantine "$TMP/$L/preview-quar" ) </dev/null \
+    >/dev/null 2>&1 || true
+  IDX="$TMP/$L/bk/.backup_hashindex.txt"
+  assert "$L: preview left the index" "[ -f '$IDX' ]"
+  chmod 200 "$IDX"
+  rc=0
+  ( cd "$TMP/$L" && "$TW" --source "$TMP/$L/src" --backup "$TMP/$L/bk" \
+      --exact --rebuild-video-meta --quarantine "$TMP/$L/quar" \
+      --exit-code-on-dupes --json-events ) </dev/null \
+    >"$TMP/$L.out" 2>"$TMP/$L.err" || rc=$?
+  chmod 600 "$IDX"
+  assert "$L: the run fails, and not with 1" "[ '$rc' != '0' ] && [ '$rc' != '1' ]"
+  assert "$L: rebuilt no video-meta index" \
+    "[ ! -e '$TMP/$L/src/.video_meta_index.csv' ] && [ ! -e '$TMP/$L/bk/.video_meta_index.csv' ]"
+  assert "$L: created no quarantine directory" "[ ! -e '$TMP/$L/quar' ]"
 fi
 
 echo

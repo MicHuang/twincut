@@ -670,8 +670,8 @@ write_cache_meta(){ local ts; ts="$(date -u +"%Y-%m-%dT%H:%M:%SZ")"; echo "# met
 # reserves for "duplicates were processed". `|| [[ $? -eq 1 ]]` cannot do
 # this: on a 2 it returns the test's own status, which is 1.
 cache_rows(){ local rc=0; grep -v '^#' "$1" || rc=$?; [[ $rc -eq 1 ]] && rc=0; return "$rc"; }
-# Read an index once, before the run prompts, writes or moves anything (see its
-# call before the backup loop). A missing index is fine: it is built later.
+# Read an index once, before the run writes or moves anything (see its call
+# after run_start). A missing index is fine: it is built later.
 preflight_index(){ [[ -f "$1" ]] || return 0; cache_rows "$1" >/dev/null; }
 should_rebuild_cache(){
   local cache_file="$1" meta; meta="$(read_cache_meta "$cache_file")"
@@ -1268,6 +1268,21 @@ if $JSON_EVENTS; then
   emit_run_start --mode "$_mode" --source "${SOURCE_DIR:-}" --dry-run "$DRY_RUN"
 fi
 
+# Read every hash index this run will use before it writes or moves anything:
+# before the video-meta rebuild and the quarantine directory below, and before
+# the scan's prompts, index writes and moves. The fix modes act one backup at a
+# time and the source index is read only after the last backup, so an
+# unreadable later index would otherwise fail the run after earlier fixes. And
+# should_rebuild_cache cannot see read errors: it would offer to rebuild such an
+# index, and write_cache_meta then truncates it, or exits 1 when it cannot
+# write it either. Apply mode reads no hash index.
+if [[ -z "$APPLY_LIST" ]]; then
+  if $DO_CROSS || $DO_BACKUP_SELF; then
+    for BDIR in ${BACKUP_DIRS[@]+"${BACKUP_DIRS[@]}"}; do preflight_index "$BDIR/$CACHE_FILE"; done
+  fi
+  if $DO_CROSS || $DO_SOURCE_SELF; then preflight_index "$SOURCE_DIR/$SOURCE_CACHE_FILE"; fi
+fi
+
 # Early rebuild of video-meta if requested (non-destructive; honored even in dry-run)
 if $REBUILD_VMETA; then
   if [[ -n "$SOURCE_DIR" ]]; then ensure_video_meta_index "$SOURCE_DIR" >/dev/null; fi
@@ -1282,17 +1297,6 @@ mkdir -p "$QUAR_DIR"
 if [[ -n "$APPLY_LIST" ]]; then
   process_apply_list
 else
-
-# Read every hash index this run will use before anything is prompted, written
-# or moved. The fix modes act one backup at a time and the source index is read
-# only after the last backup, so an unreadable later index would otherwise fail
-# the run after earlier fixes. And should_rebuild_cache cannot see read errors:
-# it would offer to rebuild such an index, and write_cache_meta then truncates
-# it, or exits 1 when it cannot write it either.
-if $DO_CROSS || $DO_BACKUP_SELF; then
-  for BDIR in ${BACKUP_DIRS[@]+"${BACKUP_DIRS[@]}"}; do preflight_index "$BDIR/$CACHE_FILE"; done
-fi
-if $DO_CROSS || $DO_SOURCE_SELF; then preflight_index "$SOURCE_DIR/$SOURCE_CACHE_FILE"; fi
 
 # 为每个备份目录建立/复用 hash 索引（带进度&抗中断）
 if $DO_CROSS || $DO_BACKUP_SELF; then
