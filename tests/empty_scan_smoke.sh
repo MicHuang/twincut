@@ -13,7 +13,9 @@
 # this survived. The cases below reach each place that reads a header-only
 # index: the source-side filter (self-check), the backup-internal dupe scan
 # and the count-only backup-dupe summary (cross-check, backup self-check),
-# and the post-run cache prune, which only non-dry runs reach.
+# and the post-run cache prune, which only non-dry runs reach. The last case
+# pins the other half of the contract: an index that cannot be read still
+# fails the run, visibly and without the "duplicates processed" exit code.
 set -euo pipefail
 
 ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)"
@@ -94,6 +96,18 @@ check_case "$L" --source "$TMP/$L/src" --backup "$TMP/$L/bk1" \
 assert "$L: still matches the source file against the second backup" \
   "grep '\"type\":\"dup_group\"' '$TMP/$L.out' | grep -q 'bk2/b.jpg'"
 
+# The worst shape before the fix: a real run that moves a duplicate and only
+# then reaches the post-run prune of an empty backup's cache. The move must
+# stand and the run must still close, reporting it.
+L=cross-check-real-moves-then-prune
+photo "$TMP/$L/src" "dup-$L" a.jpg; photo "$TMP/$L/bk1" "dup-$L" a-copy.jpg
+nomedia "$TMP/$L/bk2"
+check_case "$L" --source "$TMP/$L/src" --backup "$TMP/$L/bk1" \
+  --backup "$TMP/$L/bk2" --quarantine "$TMP/$L/quar"
+assert "$L: moved the duplicate out of the source" "[ ! -e '$TMP/$L/src/a.jpg' ]"
+assert "$L: run_end reports the move" \
+  "grep '\"type\":\"run_end\"' '$TMP/$L.out' | grep -q '\"moved\":1'"
+
 # --- legacy backup self-check: report path, and the non-dry fix path ---------
 L=report-backup-dupes; photo "$TMP/$L/src" "$L"; nomedia "$TMP/$L/bk"
 check_case "$L" --source "$TMP/$L/src" --backup "$TMP/$L/bk" \
@@ -101,6 +115,33 @@ check_case "$L" --source "$TMP/$L/src" --backup "$TMP/$L/bk" \
 L=fix-backup-dupes; photo "$TMP/$L/src" "$L"; nomedia "$TMP/$L/bk"
 check_case "$L" --source "$TMP/$L/src" --backup "$TMP/$L/bk" \
   --fix-backup-dupes --quarantine "$TMP/$L/quar"
+
+# --- the other half of the contract: an unreadable index still fails --------
+# Only grep's "no lines selected" is tolerated. An index that exists but cannot
+# be read must still end the run: not with 0, and not with 1, which
+# --exit-code-on-dupes reserves for "duplicates were processed" — and grep's
+# error must reach stderr. A write-only file is the portable way to make one;
+# root can read it anyway, so the case cannot run as root.
+if [ "$(id -u)" = 0 ]; then
+  echo "  skip unreadable-index case (running as root)"
+else
+  L=unreadable-source-index
+  photo "$TMP/$L/scan" "dup-$L" a.jpg; photo "$TMP/$L/scan" "dup-$L" b.jpg
+  ( cd "$TMP/$L" && "$TW" --self-check "$TMP/$L/scan" --dry-run ) </dev/null \
+    >/dev/null 2>&1 || true
+  IDX="$TMP/$L/scan/.source_hashindex.txt"
+  assert "$L: preview left a source index" "[ -f '$IDX' ]"
+  chmod 200 "$IDX"
+  rc=0
+  ( cd "$TMP/$L" && "$TW" --self-check "$TMP/$L/scan" --dry-run \
+      --exit-code-on-dupes --json-events ) </dev/null \
+    >"$TMP/$L.out" 2>"$TMP/$L.err" || rc=$?
+  chmod 600 "$IDX"
+  assert "$L: the run fails" "[ '$rc' != '0' ]"
+  assert "$L: not with the duplicates-processed code" "[ '$rc' != '1' ]"
+  assert "$L: grep's read error reaches stderr" \
+    "grep -q 'grep: .*source_hashindex.txt' '$TMP/$L.err'"
+fi
 
 echo
 echo "=========================================="
