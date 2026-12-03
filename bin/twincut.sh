@@ -663,9 +663,12 @@ write_cache_meta(){ local ts; ts="$(date -u +"%Y-%m-%dT%H:%M:%SZ")"; echo "# met
 # Print a hash list's data rows (every line that is not a '#' header). A cache
 # holding only its "# meta:" header, or an empty per-run list, is valid and
 # empty: grep reports "no lines selected" as status 1, which errexit/pipefail
-# would turn into an abort before run_end. Only that status is tolerated — an
-# unreadable file (2) still fails the run.
-cache_rows(){ grep -v '^#' "$1" || [[ $? -eq 1 ]]; }
+# would turn into an abort before run_end. Only that status is tolerated. Any
+# other (an unreadable file is 2) is returned unchanged, so the run fails with
+# grep's status and its message, never with the 1 that --exit-code-on-dupes
+# reserves for "duplicates were processed". `|| [[ $? -eq 1 ]]` cannot do
+# this: on a 2 it returns the test's own status, which is 1.
+cache_rows(){ local rc=0; grep -v '^#' "$1" || rc=$?; [[ $rc -eq 1 ]] && rc=0; return "$rc"; }
 should_rebuild_cache(){
   local cache_file="$1" meta; meta="$(read_cache_meta "$cache_file")"
   $REBUILD_CACHE && return 0
@@ -693,11 +696,11 @@ should_rebuild_cache(){
 prune_cache_missing(){ # keep header + live files only
   local cache_file="$1" before after tmp
   [[ -f "$cache_file" ]] || return 0
-  before=$(cache_rows "$cache_file" 2>/dev/null | wc -l | tr -d ' ')
+  before=$(cache_rows "$cache_file" | wc -l | tr -d ' ')
   tmp="$(mktemp)"; grep '^#' "$cache_file" 2>/dev/null > "$tmp" || true
-  cache_rows "$cache_file" 2>/dev/null | awk -F '\t' 'NF>=2 {print $1"\t"$2}' | while IFS=$'\t' read -r hh pp; do [[ -e "$pp" ]] && printf "%s\t%s\n" "$hh" "$pp" >> "$tmp" || true; done
+  cache_rows "$cache_file" | awk -F '\t' 'NF>=2 {print $1"\t"$2}' | while IFS=$'\t' read -r hh pp; do [[ -e "$pp" ]] && printf "%s\t%s\n" "$hh" "$pp" >> "$tmp" || true; done
   mv "$tmp" "$cache_file"
-  after=$(cache_rows "$cache_file" 2>/dev/null | wc -l | tr -d ' ')
+  after=$(cache_rows "$cache_file" | wc -l | tr -d ' ')
   local removed=$(( before - after )); (( removed > 0 )) && echo "[*] Pruned cache: $cache_file (removed $removed stale entries)" || true
 }
 
@@ -1294,10 +1297,14 @@ for BDIR in ${BACKUP_DIRS[@]+"${BACKUP_DIRS[@]}"}; do
     echo "[*] Initializing cache (metadata): $LOCAL_CACHE"
     write_cache_meta "$LOCAL_CACHE"
   fi
-  [[ -f "$LOCAL_CACHE" ]] && cat "$LOCAL_CACHE" >> "$TMP_CACHE"
+  # cache_rows, not cat: an unreadable index must fail the run here with
+  # grep's status, and cat's is 1, the --exit-code-on-dupes "duplicates were
+  # processed" code. Every TMP_CACHE reader skips '#' lines, so leaving the
+  # header out changes nothing they see.
+  if [[ -f "$LOCAL_CACHE" ]]; then cache_rows "$LOCAL_CACHE" >> "$TMP_CACHE"; fi
 
   ALREADY_INDEXED_SET="$(mktemp)"
-  grep -v '^#' "$LOCAL_CACHE" 2>/dev/null | awk -F '\t' 'NF>=2 {print $2}' > "$ALREADY_INDEXED_SET" || true
+  if [[ -f "$LOCAL_CACHE" ]]; then cache_rows "$LOCAL_CACHE" | awk -F '\t' 'NF>=2 {print $2}' > "$ALREADY_INDEXED_SET"; fi
 
   CNT_B=0; ADDED_B=0
   while IFS= read -r -d '' f; do
@@ -1453,7 +1460,7 @@ fi
 
 # If user didn't request backup-internal dupe report/fix, still compute a count-only summary
 if ( $DO_CROSS || $DO_BACKUP_SELF ) && ! $REPORT_BACKUP_DUPES && ! $FIX_BACKUP_DUPES; then
-  BK_DUPE_CNT=$(cache_rows "$TMP_CACHE" 2>/dev/null | awk -F '\t' 'NF>=2{c[$1]++} END{ s=0; for (h in c) if (c[h]>1) s+=c[h]-1; print s+0 }')
+  BK_DUPE_CNT=$(cache_rows "$TMP_CACHE" | awk -F '\t' 'NF>=2{c[$1]++} END{ s=0; for (h in c) if (c[h]>1) s+=c[h]-1; print s+0 }')
   BK_DUPE_NOTE=" (count-only)"
   [[ $BK_DUPE_CNT -gt 0 ]] && echo "[i] Backup appears to contain duplicate files: $BK_DUPE_CNT. Use --report-backup-dupes to list or --fix-backup-dupes to move them."
 fi
@@ -1469,7 +1476,10 @@ if $DRY_RUN || [[ -f "$SOURCE_CACHE" ]]; then
     echo "[*] (source) Using cache: $SOURCE_CACHE"
   fi
   SRC_ALREADY_INDEXED_SET="$(mktemp)"
-  grep -v '^#' "$SOURCE_CACHE" 2>/dev/null | awk -F '\t' 'NF>=2 {print $2}' > "$SRC_ALREADY_INDEXED_SET" || true
+  # A missing index (--force-use-cache on a first dry run) reads as empty. An
+  # unreadable one must fail here: read as empty, a real run would re-hash the
+  # source, move its duplicates, and fail only afterwards, in the cache prune.
+  if [[ -f "$SOURCE_CACHE" ]]; then cache_rows "$SOURCE_CACHE" | awk -F '\t' 'NF>=2 {print $2}' > "$SRC_ALREADY_INDEXED_SET"; fi
 fi
 
 # Prepare source video meta index when video-fast is active (cross or source self-check)
@@ -1689,7 +1699,7 @@ if $REPORT_SOURCE_DUPES || $FIX_SOURCE_DUPES; then
     SRC_FILTERED="$(mktemp)"
     SRC_DIR_PREFIX="${SOURCE_DIR%/}/"
     # Drop the cache's "# meta:" header (the per-run list has none), then pass only live rows under SOURCE_DIR
-    cache_rows "$SRC_HASHLIST_FILE" 2>/dev/null \
+    cache_rows "$SRC_HASHLIST_FILE" \
       | awk -F '\t' -v dir="$SRC_DIR_PREFIX" 'NF>=2 && index($2,dir)==1 {print $0}' \
       | while IFS=$'\t' read -r h p; do
           [[ -n "$p" && -e "$p" ]] && printf "%s\t%s\n" "$h" "$p" || true

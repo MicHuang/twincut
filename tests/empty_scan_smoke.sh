@@ -13,9 +13,10 @@
 # this survived. The cases below reach each place that reads a header-only
 # index: the source-side filter (self-check), the backup-internal dupe scan
 # and the count-only backup-dupe summary (cross-check, backup self-check),
-# and the post-run cache prune, which only non-dry runs reach. The last case
-# pins the other half of the contract: an index that cannot be read still
-# fails the run, visibly and without the "duplicates processed" exit code.
+# and the post-run cache prune, which only non-dry runs reach. The last cases
+# pin the other half of the contract: an index that cannot be read still
+# fails the run, before it moves anything, visibly, and without the
+# "duplicates processed" exit code; one that does not exist yet reads as empty.
 set -euo pipefail
 
 ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)"
@@ -119,28 +120,60 @@ check_case "$L" --source "$TMP/$L/src" --backup "$TMP/$L/bk" \
 # --- the other half of the contract: an unreadable index still fails --------
 # Only grep's "no lines selected" is tolerated. An index that exists but cannot
 # be read must still end the run: not with 0, and not with 1, which
-# --exit-code-on-dupes reserves for "duplicates were processed" — and grep's
-# error must reach stderr. A write-only file is the portable way to make one;
-# root can read it anyway, so the case cannot run as root.
+# --exit-code-on-dupes reserves for "duplicates were processed" — and the
+# reader's error must reach stderr. A write-only file is the portable way to
+# make one; root can read it anyway, so these cases cannot run as root.
+#
+# unreadable_case <label> <index> <twincut args...>
+# Previews once so <index> exists, then makes it write-only for one run with
+# --exit-code-on-dupes and restores it. The stderr check keys on "<file>: ",
+# the shape of a read error, because the run's own "Using cache: <path>" line
+# names the same file.
+unreadable_case(){
+  local label="$1" idx="$2" rc=0; shift 2
+  ( cd "$TMP/$label" && "$TW" "$@" --dry-run ) </dev/null >/dev/null 2>&1 || true
+  assert "$label: preview left the index" "[ -f '$idx' ]"
+  chmod 200 "$idx"
+  ( cd "$TMP/$label" && "$TW" "$@" --exit-code-on-dupes --json-events ) \
+    </dev/null >"$TMP/$label.out" 2>"$TMP/$label.err" || rc=$?
+  chmod 600 "$idx"
+  assert "$label: the run fails" "[ '$rc' != '0' ]"
+  assert "$label: not with the duplicates-processed code" "[ '$rc' != '1' ]"
+  assert "$label: the read error reaches stderr" \
+    "grep -qF -- '${idx##*/}: ' '$TMP/$label.err'"
+}
+
+# A missing index is not an unreadable one. --force-use-cache keeps the source
+# index "in use" on a first dry run, before any exists; that run reads it as
+# empty, as it always has.
+L=force-use-cache-first-run
+photo "$TMP/$L/src" "src-$L"; photo "$TMP/$L/bk" "bk-$L"
+check_case "$L" --source "$TMP/$L/src" --backup "$TMP/$L/bk" --dry-run \
+  --force-use-cache --quarantine "$TMP/$L/quar"
+
 if [ "$(id -u)" = 0 ]; then
-  echo "  skip unreadable-index case (running as root)"
+  echo "  skip unreadable-index cases (running as root)"
 else
   L=unreadable-source-index
   photo "$TMP/$L/scan" "dup-$L" a.jpg; photo "$TMP/$L/scan" "dup-$L" b.jpg
-  ( cd "$TMP/$L" && "$TW" --self-check "$TMP/$L/scan" --dry-run ) </dev/null \
-    >/dev/null 2>&1 || true
-  IDX="$TMP/$L/scan/.source_hashindex.txt"
-  assert "$L: preview left a source index" "[ -f '$IDX' ]"
-  chmod 200 "$IDX"
-  rc=0
-  ( cd "$TMP/$L" && "$TW" --self-check "$TMP/$L/scan" --dry-run \
-      --exit-code-on-dupes --json-events ) </dev/null \
-    >"$TMP/$L.out" 2>"$TMP/$L.err" || rc=$?
-  chmod 600 "$IDX"
-  assert "$L: the run fails" "[ '$rc' != '0' ]"
-  assert "$L: not with the duplicates-processed code" "[ '$rc' != '1' ]"
-  assert "$L: grep's read error reaches stderr" \
-    "grep -q 'grep: .*source_hashindex.txt' '$TMP/$L.err'"
+  unreadable_case "$L" "$TMP/$L/scan/.source_hashindex.txt" \
+    --self-check "$TMP/$L/scan" --dry-run
+
+  # A real run must fail before it moves anything. Read as empty, an
+  # unreadable source index makes the run re-hash the source, move the
+  # duplicate, and only then fail, in the post-run prune.
+  L=unreadable-source-index-real-run
+  photo "$TMP/$L/src" "dup-$L" a.jpg; photo "$TMP/$L/bk" "dup-$L" a-copy.jpg
+  unreadable_case "$L" "$TMP/$L/src/.source_hashindex.txt" \
+    --source "$TMP/$L/src" --backup "$TMP/$L/bk" --quarantine "$TMP/$L/quar"
+  assert "$L: moved nothing" "[ -e '$TMP/$L/src/a.jpg' ]"
+
+  # The backup index too: a run reads it before it scans the source.
+  L=unreadable-backup-index
+  photo "$TMP/$L/src" "src-$L"; photo "$TMP/$L/bk" "bk-$L"
+  unreadable_case "$L" "$TMP/$L/bk/.backup_hashindex.txt" \
+    --source "$TMP/$L/src" --backup "$TMP/$L/bk" --dry-run \
+    --quarantine "$TMP/$L/quar"
 fi
 
 echo
