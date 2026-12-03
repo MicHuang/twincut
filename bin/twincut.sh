@@ -657,7 +657,8 @@ is_video_ext(){
   return 1
 }
 
-# Cache meta
+# Cache meta. read_cache_meta discards grep's errors: an index it cannot read
+# has already failed the run in preflight_index.
 read_cache_meta(){ [[ -f "$1" ]] && grep -m1 '^# meta:' "$1" 2>/dev/null || true; }
 write_cache_meta(){ local ts; ts="$(date -u +"%Y-%m-%dT%H:%M:%SZ")"; echo "# meta: algo=$ALGO; min_size=$MIN_SIZE; exts=$EXTS; created=$ts" > "$1"; }
 # Print a hash list's data rows (every line that is not a '#' header). A cache
@@ -669,6 +670,9 @@ write_cache_meta(){ local ts; ts="$(date -u +"%Y-%m-%dT%H:%M:%SZ")"; echo "# met
 # reserves for "duplicates were processed". `|| [[ $? -eq 1 ]]` cannot do
 # this: on a 2 it returns the test's own status, which is 1.
 cache_rows(){ local rc=0; grep -v '^#' "$1" || rc=$?; [[ $rc -eq 1 ]] && rc=0; return "$rc"; }
+# Read an index once, before the run prompts, writes or moves anything (see its
+# call before the backup loop). A missing index is fine: it is built later.
+preflight_index(){ [[ -f "$1" ]] || return 0; cache_rows "$1" >/dev/null; }
 should_rebuild_cache(){
   local cache_file="$1" meta; meta="$(read_cache_meta "$cache_file")"
   $REBUILD_CACHE && return 0
@@ -1279,6 +1283,17 @@ if [[ -n "$APPLY_LIST" ]]; then
   process_apply_list
 else
 
+# Read every hash index this run will use before anything is prompted, written
+# or moved. The fix modes act one backup at a time and the source index is read
+# only after the last backup, so an unreadable later index would otherwise fail
+# the run after earlier fixes. And should_rebuild_cache cannot see read errors:
+# it would offer to rebuild such an index, and write_cache_meta then truncates
+# it, or exits 1 when it cannot write it either.
+if $DO_CROSS || $DO_BACKUP_SELF; then
+  for BDIR in ${BACKUP_DIRS[@]+"${BACKUP_DIRS[@]}"}; do preflight_index "$BDIR/$CACHE_FILE"; done
+fi
+if $DO_CROSS || $DO_SOURCE_SELF; then preflight_index "$SOURCE_DIR/$SOURCE_CACHE_FILE"; fi
+
 # 为每个备份目录建立/复用 hash 索引（带进度&抗中断）
 if $DO_CROSS || $DO_BACKUP_SELF; then
 for BDIR in ${BACKUP_DIRS[@]+"${BACKUP_DIRS[@]}"}; do
@@ -1297,10 +1312,9 @@ for BDIR in ${BACKUP_DIRS[@]+"${BACKUP_DIRS[@]}"}; do
     echo "[*] Initializing cache (metadata): $LOCAL_CACHE"
     write_cache_meta "$LOCAL_CACHE"
   fi
-  # cache_rows, not cat: an unreadable index must fail the run here with
-  # grep's status, and cat's is 1, the --exit-code-on-dupes "duplicates were
-  # processed" code. Every TMP_CACHE reader skips '#' lines, so leaving the
-  # header out changes nothing they see.
+  # cache_rows rather than cat, whose failure status is 1, the
+  # --exit-code-on-dupes "duplicates were processed" code. Every TMP_CACHE
+  # reader skips '#' lines, so leaving the header out changes nothing they see.
   if [[ -f "$LOCAL_CACHE" ]]; then cache_rows "$LOCAL_CACHE" >> "$TMP_CACHE"; fi
 
   ALREADY_INDEXED_SET="$(mktemp)"
@@ -1476,9 +1490,9 @@ if $DRY_RUN || [[ -f "$SOURCE_CACHE" ]]; then
     echo "[*] (source) Using cache: $SOURCE_CACHE"
   fi
   SRC_ALREADY_INDEXED_SET="$(mktemp)"
-  # A missing index (--force-use-cache on a first dry run) reads as empty. An
-  # unreadable one must fail here: read as empty, a real run would re-hash the
-  # source, move its duplicates, and fail only afterwards, in the cache prune.
+  # A missing index (--force-use-cache on a first dry run) reads as empty; an
+  # unreadable one must not, or a real run would re-hash the source, move its
+  # duplicates, and fail only afterwards, in the cache prune.
   if [[ -f "$SOURCE_CACHE" ]]; then cache_rows "$SOURCE_CACHE" | awk -F '\t' 'NF>=2 {print $2}' > "$SRC_ALREADY_INDEXED_SET"; fi
 fi
 

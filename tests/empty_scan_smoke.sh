@@ -121,19 +121,20 @@ check_case "$L" --source "$TMP/$L/src" --backup "$TMP/$L/bk" \
 # Only grep's "no lines selected" is tolerated. An index that exists but cannot
 # be read must still end the run: not with 0, and not with 1, which
 # --exit-code-on-dupes reserves for "duplicates were processed" — and the
-# reader's error must reach stderr. A write-only file is the portable way to
-# make one; root can read it anyway, so these cases cannot run as root.
+# reader's error must reach stderr. Mode 200 (write-only) or 000 is the
+# portable way to make one; root can read either anyway, so these cases cannot
+# run as root.
 #
-# unreadable_case <label> <index> <twincut args...>
-# Previews once so <index> exists, then makes it write-only for one run with
+# unreadable_case <label> <index> <mode> <twincut args...>
+# Previews once so <index> exists, then gives it <mode> for one run with
 # --exit-code-on-dupes and restores it. The stderr check keys on "<file>: ",
 # the shape of a read error, because the run's own "Using cache: <path>" line
 # names the same file.
 unreadable_case(){
-  local label="$1" idx="$2" rc=0; shift 2
+  local label="$1" idx="$2" mode="$3" rc=0; shift 3
   ( cd "$TMP/$label" && "$TW" "$@" --dry-run ) </dev/null >/dev/null 2>&1 || true
   assert "$label: preview left the index" "[ -f '$idx' ]"
-  chmod 200 "$idx"
+  chmod "$mode" "$idx"
   ( cd "$TMP/$label" && "$TW" "$@" --exit-code-on-dupes --json-events ) \
     </dev/null >"$TMP/$label.out" 2>"$TMP/$label.err" || rc=$?
   chmod 600 "$idx"
@@ -156,7 +157,7 @@ if [ "$(id -u)" = 0 ]; then
 else
   L=unreadable-source-index
   photo "$TMP/$L/scan" "dup-$L" a.jpg; photo "$TMP/$L/scan" "dup-$L" b.jpg
-  unreadable_case "$L" "$TMP/$L/scan/.source_hashindex.txt" \
+  unreadable_case "$L" "$TMP/$L/scan/.source_hashindex.txt" 200 \
     --self-check "$TMP/$L/scan" --dry-run
 
   # A real run must fail before it moves anything. Read as empty, an
@@ -164,15 +165,46 @@ else
   # duplicate, and only then fail, in the post-run prune.
   L=unreadable-source-index-real-run
   photo "$TMP/$L/src" "dup-$L" a.jpg; photo "$TMP/$L/bk" "dup-$L" a-copy.jpg
-  unreadable_case "$L" "$TMP/$L/src/.source_hashindex.txt" \
+  unreadable_case "$L" "$TMP/$L/src/.source_hashindex.txt" 200 \
     --source "$TMP/$L/src" --backup "$TMP/$L/bk" --quarantine "$TMP/$L/quar"
   assert "$L: moved nothing" "[ -e '$TMP/$L/src/a.jpg' ]"
 
   # The backup index too: a run reads it before it scans the source.
   L=unreadable-backup-index
   photo "$TMP/$L/src" "src-$L"; photo "$TMP/$L/bk" "bk-$L"
-  unreadable_case "$L" "$TMP/$L/bk/.backup_hashindex.txt" \
+  unreadable_case "$L" "$TMP/$L/bk/.backup_hashindex.txt" 200 \
     --source "$TMP/$L/src" --backup "$TMP/$L/bk" --dry-run \
+    --quarantine "$TMP/$L/quar"
+
+  # The fix modes act one backup at a time, and the source index is read only
+  # after the last backup. Every index must be read before the first fix, or
+  # an unreadable later index costs an earlier backup a file.
+  L=unreadable-later-backup-fix
+  photo "$TMP/$L/src" "src-$L"; photo "$TMP/$L/bk2" "bk2-$L"
+  photo "$TMP/$L/bk1" "dup-$L" x.jpg; photo "$TMP/$L/bk1" "dup-$L" y.jpg
+  unreadable_case "$L" "$TMP/$L/bk2/.backup_hashindex.txt" 200 \
+    --source "$TMP/$L/src" --backup "$TMP/$L/bk1" --backup "$TMP/$L/bk2" \
+    --fix-backup-dupes --quarantine "$TMP/$L/quar"
+  assert "$L: moved nothing" \
+    "[ -e '$TMP/$L/bk1/x.jpg' ] && [ -e '$TMP/$L/bk1/y.jpg' ]"
+
+  L=unreadable-source-index-backup-fix
+  photo "$TMP/$L/src" "src-$L"
+  photo "$TMP/$L/bk" "dup-$L" x.jpg; photo "$TMP/$L/bk" "dup-$L" y.jpg
+  unreadable_case "$L" "$TMP/$L/src/.source_hashindex.txt" 200 \
+    --source "$TMP/$L/src" --backup "$TMP/$L/bk" \
+    --fix-backup-dupes --fix-source-dupes --quarantine "$TMP/$L/quar"
+  assert "$L: moved nothing" \
+    "[ -e '$TMP/$L/bk/x.jpg' ] && [ -e '$TMP/$L/bk/y.jpg' ]"
+
+  # Nor may the run offer to rebuild an index it cannot read. Rewriting one
+  # truncates it, and when it cannot be written either, the failed redirect
+  # exits 1. --rebuild-cache reaches that write without a terminal; accepting
+  # the interactive "Cache exists without metadata. Rebuild now?" does too.
+  L=unreadable-index-rebuild
+  photo "$TMP/$L/src" "src-$L"; photo "$TMP/$L/bk" "bk-$L"
+  unreadable_case "$L" "$TMP/$L/bk/.backup_hashindex.txt" 000 \
+    --source "$TMP/$L/src" --backup "$TMP/$L/bk" --dry-run --rebuild-cache \
     --quarantine "$TMP/$L/quar"
 fi
 
