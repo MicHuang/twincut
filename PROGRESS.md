@@ -10,7 +10,7 @@
 
 ## Status Board  _(overwrite this section to reflect current reality)_
 
-**Current milestone:** **F-H9 zero-candidate scans end without `run_end`**: in review as draft PR #29 (claude@mac-joyce, `claude/empty-scan-run-end`). Tier-1 approved in round 4 (codex, the review of record). Next: CI, then the user's merge decision. F-H8 merged as `65caf34` and I-1 as `56469e2` (both 2026-09-10).
+**Current milestone:** none active. F-H9 merged as `2698f2c` (PR #29, 2026-12-03) and was verified on `main`. The next task comes from Next up. F-H8 merged as `65caf34` and I-1 as `56469e2` (both 2026-09-10).
 
 **RPT1 rollout:** T5 is complete. The repository is now at `2026-07-30-rpt1`, so Codex and Claude can discover and safely submit downstream agent-team reports; the two initial adoption entries are preserved in a semantic archive.
 
@@ -18,7 +18,7 @@
 
 | # | 任务 | owner | status | 备注 |
 |---|------|-------|--------|------|
-| F-H9 | zero-candidate scans end without `run_end` | claude@mac-joyce | in-review | Draft PR #29 on `claude/empty-scan-run-end`, claimed 2026-12-02. Every scan mode whose scan finds no media now exits 0 with exactly one `run_end status=succeeded`. A hash index that exists but cannot be read fails the run with exit 2 and grep's message, right after `run_start` and before any write, prompt or move. A missing index still reads as empty. Tier-1: codex (record) requested changes three times (`1396a06`, `9a4b2e1`, `e7391bd`) and approved round 4 (`0c7536d`); its round-4 findings went into the test-only `74ab423`. gemini approved rounds 1–3; its round-4 reply had no verdict. Verified: `tests/empty_scan_smoke.sh` 105/105, red first, mutation-checked; `make test`; the CI shellcheck gate; `bash -n`; `git diff --check`. Next: CI on the PR, then the user's merge decision. Blocked = a red CI job: fix it on the branch, and run a new codex round if the fix changes `bin/`. |
+| F-H9 | zero-candidate scans end without `run_end` | claude@mac-joyce | done | PR #29 → `2698f2c` (2026-12-03). A scan that finds no media now exits 0 with exactly one `run_end status=succeeded` in every mode. A hash index that exists but cannot be read fails the run with exit 2 and grep's message, right after `run_start` and before any write, prompt or move. `tests/empty_scan_smoke.sh` runs in `make test` and CI `shell-tests`. Tier-1: codex (record) approved round 4. Behavior change: a dry run against an unreadable source index fails instead of re-hashing. |
 | F-H8 | installed-symlink `LIB_DIR` resolution | claude@macmini-yiqi | done | PR #28 → `65caf34` (2026-09-10). A bash-3.2 `readlink` loop (40-hop cap) lets the installed `~/.local/bin/twincut` symlink find `lib/`, so an installed user's Web UI gets its event channel. `tests/installed_symlink_smoke.sh` (five symlink shapes) runs in `make test`, CI `shell-tests` and the macOS job. Behavior change: `V_EQ_BIN` resolves next to the real script; `V_EQ_BIN=` still overrides. |
 | I-1 | Web UI i18n (en + zh-Hans) | claude@macmini-yiqi | done | PR #27 → `56469e2` (2026-09-10). Per-locale template sets bind `t`/`tmap`/`lang` at parse time; the language resolves cookie → `--lang` → `Accept-Language` → `en`; tests enforce catalog parity and coverage. The user's bilingual copy sign-off is still open (Next up). |
 | F-H7 | pre-use apply-path contract cleanup | codex@macmini-yiqi | done | PR #25 → `7d702fc` (2026-07-20). Exact apply status without disabling strict mode; `qmove` is the sole owner of destination-dir creation. |
@@ -62,6 +62,15 @@ Closed milestone history lives in docs/progress/archive/. Keep this root PROGRES
 ---
 
 ## Handoff Log  _(append only, newest on top)_
+
+### 2026-12-03 `[claude]@mac-joyce` — F-H9 merged (PR #29) and verified on main
+- **Merged.** The user merged PR #29 as merge commit `2698f2c`. Its tree is identical to `fe2856a`, the head both CI runs (push and pull_request, all four jobs) passed on.
+- **Post-merge verification on `main`**, re-run rather than inherited from the PR:
+  - `make test` exit 0, `tests/empty_scan_smoke.sh` 105/105.
+  - The CI shellcheck gate, `bash -n`, `go vet ./...` and `gofmt -l .` are clean.
+  - The original report (`--self-check --dry-run --json-events` on a directory holding only non-media files) exits 0 with one `run_end status=succeeded` and a SUMMARY. So does the two-`.jpg` control, with its `dup_group`. Both held run directly and through a temporary symlink. twincut is not installed on mac-joyce (`~/.local/bin/twincut` is absent), so the symlink stood in for the installed path.
+- **Process.** This close-out goes through a PR because peer-handoff.md makes `main` pull-only: never commit to `main` locally. The I-1 close (`2acffab`) was a direct commit to `main`, against that invariant. The protocol also says to delete a merged remote branch, which this repo has not done so far. `claude/empty-scan-run-end` is left in place for the user to decide.
+- **Next.** No task is claimed. The candidates are in Next up: the I-1 copy sign-off (the user's), and F-H9 follow-ups (a)–(c). (a) is an event-contract decision.
 
 ### 2026-12-03 `[claude]@mac-joyce` — F-H9 resumed; Tier-1 approved in round 4; draft PR #29
 - **State.** The branch adds `9a4b2e1`, `e7391bd` and `0c7536d` (the fixes for review rounds 1–3) and the test-only `74ab423` (round-4 findings) to the 2026-12-02 commits. Draft PR #29 is open. The merge is the user's.
