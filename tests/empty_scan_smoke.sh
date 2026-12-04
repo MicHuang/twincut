@@ -87,6 +87,14 @@ L=cross-check-real; nomedia "$TMP/$L/src"; nomedia "$TMP/$L/bk"
 check_case "$L" --source "$TMP/$L/src" --backup "$TMP/$L/bk" \
   --quarantine "$TMP/$L/quar"
 
+# --exit-code-on-dupes reserves 1 for "duplicates were processed"; a scan that
+# finds nothing must still exit 0 under it, which is what the abort broke.
+L=self-check-dry-exit-code; nomedia "$TMP/$L/scan"
+check_case "$L" --self-check "$TMP/$L/scan" --dry-run --exit-code-on-dupes
+L=cross-check-real-exit-code; nomedia "$TMP/$L/src"; nomedia "$TMP/$L/bk"
+check_case "$L" --source "$TMP/$L/src" --backup "$TMP/$L/bk" \
+  --exit-code-on-dupes --quarantine "$TMP/$L/quar"
+
 # An empty FIRST backup must not cost the match against a later one: the scan
 # runs per backup, and the first pass sees only header lines.
 L=cross-check-first-backup-empty
@@ -128,13 +136,19 @@ check_case "$L" --source "$TMP/$L/src" --backup "$TMP/$L/bk" \
 # unreadable_case <label> <index> <mode> <twincut args...>
 # Previews once so <index> exists and keeps a copy of it, then gives it <mode>
 # for one run with --exit-code-on-dupes and restores it. The run must leave the
-# index as it was. The stderr check keys on "<file>: ", the shape of a read
-# error, because the run's own "Using cache: <path>" line names the same file.
+# index as it was: the same bytes, and not written at all, even with the same
+# bytes. For that the index is backdated and its copy stamped a minute later:
+# any write moves the index's mtime to now, past the copy's, whatever the
+# timestamp resolution (chmod does not touch mtime; twincut never reads an
+# index's). The stderr check keys on "<file>: ", the shape of a read error,
+# because the run's own "Using cache: <path>" line names the same file.
 unreadable_case(){
   local label="$1" idx="$2" mode="$3" rc=0; shift 3
   ( cd "$TMP/$label" && "$TW" "$@" --dry-run ) </dev/null >/dev/null 2>&1 || true
   assert "$label: preview left the index" "[ -f '$idx' ]"
+  [ -f "$idx" ] || return 0   # nothing to test; the cases after still run
   cp "$idx" "$TMP/$label.idx"
+  touch -t 200001010000 "$idx"; touch -t 200001010001 "$TMP/$label.idx"
   chmod "$mode" "$idx"
   ( cd "$TMP/$label" && "$TW" "$@" --exit-code-on-dupes --json-events ) \
     </dev/null >"$TMP/$label.out" 2>"$TMP/$label.err" || rc=$?
@@ -143,7 +157,10 @@ unreadable_case(){
   assert "$label: not with the duplicates-processed code" "[ '$rc' != '1' ]"
   assert "$label: the read error reaches stderr" \
     "grep -qF -- '${idx##*/}: ' '$TMP/$label.err'"
-  assert "$label: left the index as it was" "cmp -s '$TMP/$label.idx' '$idx'"
+  assert "$label: left the index's bytes as they were" \
+    "cmp -s '$TMP/$label.idx' '$idx'"
+  assert "$label: did not write the index" \
+    "[ -z \"\$(find '$idx' -newer '$TMP/$label.idx')\" ]"
 }
 
 # A missing index is not an unreadable one. --force-use-cache keeps the source
@@ -223,17 +240,19 @@ else
     >/dev/null 2>&1 || true
   IDX="$TMP/$L/bk/.backup_hashindex.txt"
   assert "$L: preview left the index" "[ -f '$IDX' ]"
-  chmod 200 "$IDX"
-  rc=0
-  ( cd "$TMP/$L" && "$TW" --source "$TMP/$L/src" --backup "$TMP/$L/bk" \
-      --exact --rebuild-video-meta --quarantine "$TMP/$L/quar" \
-      --exit-code-on-dupes --json-events ) </dev/null \
-    >"$TMP/$L.out" 2>"$TMP/$L.err" || rc=$?
-  chmod 600 "$IDX"
-  assert "$L: the run fails, and not with 1" "[ '$rc' != '0' ] && [ '$rc' != '1' ]"
-  assert "$L: rebuilt no video-meta index" \
-    "[ ! -e '$TMP/$L/src/.video_meta_index.csv' ] && [ ! -e '$TMP/$L/bk/.video_meta_index.csv' ]"
-  assert "$L: created no quarantine directory" "[ ! -e '$TMP/$L/quar' ]"
+  if [ -f "$IDX" ]; then
+    chmod 200 "$IDX"
+    rc=0
+    ( cd "$TMP/$L" && "$TW" --source "$TMP/$L/src" --backup "$TMP/$L/bk" \
+        --exact --rebuild-video-meta --quarantine "$TMP/$L/quar" \
+        --exit-code-on-dupes --json-events ) </dev/null \
+      >"$TMP/$L.out" 2>"$TMP/$L.err" || rc=$?
+    chmod 600 "$IDX"
+    assert "$L: the run fails, and not with 1" "[ '$rc' != '0' ] && [ '$rc' != '1' ]"
+    assert "$L: rebuilt no video-meta index" \
+      "[ ! -e '$TMP/$L/src/.video_meta_index.csv' ] && [ ! -e '$TMP/$L/bk/.video_meta_index.csv' ]"
+    assert "$L: created no quarantine directory" "[ ! -e '$TMP/$L/quar' ]"
+  fi
 fi
 
 echo
